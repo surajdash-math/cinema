@@ -1,0 +1,76 @@
+name: Publish website
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      actions: write
+      pages: write
+      id-token: write
+    steps:
+      - name: Remove any leftover transfer package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts"
+          gh api --paginate "$endpoint?name=github-pages&per_page=100" \
+            --jq '.artifacts[] | select(.name == "github-pages") | .id' > "$RUNNER_TEMP/previous-packages"
+          while read -r id; do
+            gh api --method DELETE "$endpoint/$id"
+          done < "$RUNNER_TEMP/previous-packages"
+
+      - name: Prepare approved website files
+        env:
+          RELEASE_REPOSITORY: ${{ secrets.RELEASE_REPOSITORY }}
+          RELEASE_READ_KEY: ${{ secrets.RELEASE_READ_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/release-key"
+          hosts="$RUNNER_TEMP/github-host"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_READ_KEY" > "$key"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts'"
+          git clone --quiet --depth 1 --no-tags --single-branch --branch main \
+            "git@github.com:$RELEASE_REPOSITORY.git" "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          git cat-file -e HEAD:index.html
+          git ls-tree -r HEAD | awk '$1 != "100644" && $1 != "100755" { exit 1 }'
+          git archive --format=tar --output="$RUNNER_TEMP/artifact.tar" 'HEAD^{tree}' -- . ':!.git*' ':!.github'
+
+      - name: Transfer files to GitHub Pages
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: github-pages
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Publish
+        id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+
+      - name: Remove the transfer package
+        if: ${{ always() && steps.upload.outputs.artifact-id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
